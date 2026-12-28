@@ -485,6 +485,26 @@ class TaxonNamespaceTaxonManagement(unittest.TestCase):
         tx = [t.label for t in taxa]
         self.assertEqual(tx, self.str_labels)
 
+    def test_get_taxa_duplicate_labels_and_requests(self):
+        tns = TaxonNamespace()
+        first = tns.new_taxon("A")
+        second = tns.new_taxon("B")
+        third = tns.new_taxon("a")
+        labels = ["b", "missing", "A", "B", "a"]
+        self.assertEqual(tns.get_taxa(labels), [second, first, third])
+        self.assertEqual(tns.get_taxa(labels, first_match_only=True),
+                         [second, first, second, first])
+        tns.is_case_sensitive = True
+        self.assertEqual(tns.get_taxa(labels), [first, second, third])
+        self.assertEqual(tns.get_taxa(tuple(labels), is_case_sensitive=False),
+                         [second, first, third])
+
+    def test_get_taxa_after_relabeling(self):
+        tns = TaxonNamespace(["A", "B"])
+        self.assertEqual(tns.get_taxa(["b", "a"]), [tns[1], tns[0]])
+        tns[0].label = "C"
+        self.assertEqual(tns.get_taxa(["a", "b"]), [tns[1]])
+
     def test_get_nonexistant_taxa_by_label(self):
         tns = TaxonNamespace(self.str_labels)
         check = ["u", "x", "y",]

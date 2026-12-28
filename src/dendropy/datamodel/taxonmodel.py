@@ -1164,6 +1164,24 @@ class TaxonNamespace(
             A list containing zero or more |Taxon| objects with labels
             matching ``label``.
         """
+        # Group by the first occurrence of each requested label. Scanning the
+        # namespace once keeps distinct taxa with the same label in their
+        # original order. Leave lazy iterables to the per-label lookup below.
+        if (
+            not first_match_only
+            and is_case_sensitive is not True
+            and not (is_case_sensitive is None and self.is_case_sensitive)
+            and type(labels) in (list, tuple)
+            and len(labels) > 1
+            and all(type(label) is str for label in labels)
+        ):
+            matches = {label.lower(): [] for label in labels}
+            for taxon in self._taxa:
+                group = matches.get(taxon.lower_cased_label)
+                if group is not None:
+                    group.append(taxon)
+            return [taxon for group in matches.values() for taxon in group]
+
         taxa = []
         for label in labels:
             tt = self._lookup_label(label=label,
