@@ -1,0 +1,243 @@
+name: Compare batch lookups and MRCA results on the same tree
+on:
+  push:
+    branches: ['verify/taxon-batches-09284a2']
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      matrix:
+        python: ["3.12"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 09284a29730d518bb3b79aaf075c63b1ce0bbfd3
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify the tested source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 09284a29730d518bb3b79aaf075c63b1ce0bbfd3
+          test "$(git rev-parse HEAD^)" = f0ba7d91fc082728157437841e00dd994b8f723f
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/dendropy/datamodel/taxonmodel.py\ntests/unittests/test_datamodel_taxon.py')"
+          git show HEAD^:src/dendropy/datamodel/taxonmodel.py > before.py
+          python -m pip install 'setuptools<81' 'pytest<9'
+          echo "PYTHONPATH=$PWD/src" >> "$GITHUB_ENV"
+          cat > ref.py <<'PY'
+          import ast,sys,random,gc,time,statistics,tracemalloc
+          from pathlib import Path
+          import dendropy
+          from dendropy import TaxonNamespace as NS,Tree
+          assert Path(dendropy.__file__).resolve()==Path("src/dendropy/__init__.py").resolve()
+          def method(path):
+              text=Path(path).read_text()
+              cls=next(n for n in ast.parse(text).body if isinstance(n,ast.ClassDef) and n.name=="TaxonNamespace")
+              node=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="get_taxa")
+              env={}
+              exec(compile(ast.Module(body=[node],type_ignores=[]),path,"exec"),env)
+              return env["get_taxa"]
+          old=method("before.py")
+          new=NS.get_taxa
+          print("ENV",sys.version,dendropy.__file__)
+          def parity():
+              rng=random.Random(1053)
+              labels=[None,0,1,"1","A","b","B","a","ß","SS","İ","i","Σ","ς","é","é","X","", "none"]
+              count=0
+              for n in [0,1,2,8,50,101]:
+                  for default in (False,True):
+                      for override in (None,False,True):
+                          for first in (False,True):
+                              ns=NS(is_case_sensitive=default)
+                              for _ in range(n): ns.new_taxon(rng.choice(labels))
+                              for m in (0,1,2,3,5,25,100):
+                                  for query in [rng.choices(labels[3:],k=m),rng.choices(labels,k=m)]:
+                                      for kind in [list,tuple,iter]:
+                                          a=old(ns,kind(query),override,first)
+                                          b=new(ns,kind(query),override,first)
+                                          assert len(a)==len(b) and all(x is y for x,y in zip(a,b)), (n,m,first,override)
+                                          count+=1
+                              if n: ns[0].label="New"
+                              assert old(ns,["new","a"])==new(ns,["new","a"])
+              for f in (old,new):
+                  ns=NS(["A","B"])
+                  def names():
+                      yield "a"
+                      ns[1].label="C"
+                      yield "c"
+                  assert f(ns,names())==list(ns)
+              print("PARITY",count,"identical lengths, order and object identity plus 72 relabel and lazy input checks")
+          PY
+      - name: Compare with the parent on duplicate labels and non-string input
+        run: |
+          python -c 'import ref; ref.parity()'
+          python -m pytest -q tests/unittests/test_datamodel_taxon.py tests/unittests/test_datamodel_tree_taxon_management.py
+      - name: Compare against independent parent chains and time both implementations
+        run: |
+          python -u - <<'PY'
+          from ref import *
+          print("CPU",next(x.strip() for x in Path("/proc/cpuinfo").read_text().splitlines() if x.startswith("model name")))
+          def load(path):
+              return Tree.get(path=str(path),schema="newick",rooting="force-rooted",tree_offset=0)
+          def common(nodes):
+              lineage=[]
+              n=nodes[0]
+              while n is not None:
+                  lineage.append(n)
+                  n=n.parent_node
+              shared=set(lineage)
+              for n in nodes[1:]:
+                  s=set()
+                  while n is not None:
+                      s.add(n)
+                      n=n.parent_node
+                  shared.intersection_update(s)
+              return next(n for n in lineage if n in shared)
+          def measure(label,op,n=8,loops=1):
+              pairs=[]
+              for i in range(-1,n):
+                  row={}
+                  for f in ((new,old) if i%2 else (old,new)):
+                      NS.get_taxa=f
+                      gc.collect()
+                      t=time.perf_counter_ns()
+                      for _ in range(loops):
+                          got=op()
+                      elapsed=(time.perf_counter_ns()-t)/1e6/loops
+                      assert got
+                      row[f]=elapsed
+                  if i>=0:pairs.append(row)
+              med=[round(statistics.median(r[f] for r in pairs),5)for f in (old,new)]
+              print("TIME",label,loops,n,med,"wins",sum(r[old]>r[new]for r in pairs),flush=True)
+          for name in ["Jetz_et_al_2012_Aves.sample.tree.newick","Bininda-emonds_2007_mammals.newick"]:
+              path=Path("tests/unittests/data/trees")/name
+              t=load(path)
+              t.encode_bipartitions(suppress_unifurcations=False,collapse_unrooted_basal_bifurcation=False)
+              leaves=list(t.leaf_node_iter())
+              ns=t.taxon_namespace
+              print("DATA",name,len(leaves),len(ns))
+              assert len({n.taxon.label.lower() for n in leaves})==len(leaves)
+              checks=0
+              for size in (1,2,4,16,64,256):
+                  sample=leaves[123:123+size]
+                  names=[n.taxon.label for n in reversed(sample)]
+                  target=common(sample)
+                  for f in (old,new):
+                      NS.get_taxa=f
+                      assert t.mrca(taxon_labels=names) is target
+                  def query():
+                      return t.mrca(taxon_labels=names) is target
+                  measure((name,size,"loaded"),query,loops=max(1,16//size))
+                  peaks=[]
+                  for f in (old,new):
+                      NS.get_taxa=f
+                      tracemalloc.start()
+                      assert query()
+                      peaks.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                  print("PEAK",size,peaks)
+                  for i in range(8):
+                      nodes=random.Random(i).sample(leaves,size)
+                      expect=common(nodes)
+                      for f in (old,new):
+                          NS.get_taxa=f
+                          assert t.mrca(taxon_labels=[n.taxon.label.swapcase() for n in nodes]) is expect
+                          checks+=1
+              print("INDEPENDENT",checks)
+              for size in (2,256):
+                  names=[n.taxon.label for n in leaves[123:123+size]]
+                  target=t.mrca(taxon_labels=names).edge.bipartition.leafset_bitmask
+                  def end_to_end():
+                      tree=load(path)
+                      return tree.mrca(taxon_labels=names).edge.bipartition.leafset_bitmask==target
+                  measure((name,size,"parse+encode+mrca"),end_to_end,6)
+          NS.get_taxa=new
+          PY
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9","3.13"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 09284a29730d518bb3b79aaf075c63b1ce0bbfd3
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify the tested source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 09284a29730d518bb3b79aaf075c63b1ce0bbfd3
+          test "$(git rev-parse HEAD^)" = f0ba7d91fc082728157437841e00dd994b8f723f
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/dendropy/datamodel/taxonmodel.py\ntests/unittests/test_datamodel_taxon.py')"
+          git show HEAD^:src/dendropy/datamodel/taxonmodel.py > before.py
+          python -m pip install 'setuptools<81' 'pytest<9'
+          echo "PYTHONPATH=$PWD/src" >> "$GITHUB_ENV"
+          cat > ref.py <<'PY'
+          import ast,sys,random,gc,time,statistics,tracemalloc
+          from pathlib import Path
+          import dendropy
+          from dendropy import TaxonNamespace as NS,Tree
+          assert Path(dendropy.__file__).resolve()==Path("src/dendropy/__init__.py").resolve()
+          def method(path):
+              text=Path(path).read_text()
+              cls=next(n for n in ast.parse(text).body if isinstance(n,ast.ClassDef) and n.name=="TaxonNamespace")
+              node=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="get_taxa")
+              env={}
+              exec(compile(ast.Module(body=[node],type_ignores=[]),path,"exec"),env)
+              return env["get_taxa"]
+          old=method("before.py")
+          new=NS.get_taxa
+          print("ENV",sys.version,dendropy.__file__)
+          def parity():
+              rng=random.Random(1053)
+              labels=[None,0,1,"1","A","b","B","a","ß","SS","İ","i","Σ","ς","é","é","X","", "none"]
+              count=0
+              for n in [0,1,2,8,50,101]:
+                  for default in (False,True):
+                      for override in (None,False,True):
+                          for first in (False,True):
+                              ns=NS(is_case_sensitive=default)
+                              for _ in range(n): ns.new_taxon(rng.choice(labels))
+                              for m in (0,1,2,3,5,25,100):
+                                  for query in [rng.choices(labels[3:],k=m),rng.choices(labels,k=m)]:
+                                      for kind in [list,tuple,iter]:
+                                          a=old(ns,kind(query),override,first)
+                                          b=new(ns,kind(query),override,first)
+                                          assert len(a)==len(b) and all(x is y for x,y in zip(a,b)), (n,m,first,override)
+                                          count+=1
+                              if n: ns[0].label="New"
+                              assert old(ns,["new","a"])==new(ns,["new","a"])
+              for f in (old,new):
+                  ns=NS(["A","B"])
+                  def names():
+                      yield "a"
+                      ns[1].label="C"
+                      yield "c"
+                  assert f(ns,names())==list(ns)
+              print("PARITY",count,"identical lengths, order and object identity plus 72 relabel and lazy input checks")
+          PY
+      - name: Compare with the parent on duplicate labels and non-string input
+        run: |
+          python -c 'import ref; ref.parity()'
+          python -m pytest -q tests/unittests/test_datamodel_taxon.py tests/unittests/test_datamodel_tree_taxon_management.py
+      - name: Lint with the project rule sets
+        run: |
+          python -m pip install ruff
+          ruff check --select=E9,F63,F7,F82,W605 --target-version=py37 src/dendropy/datamodel/taxonmodel.py tests/unittests/test_datamodel_taxon.py
+          ruff check --select=F811 --target-version=py37 tests/unittests/test_datamodel_taxon.py
+      - name: Unit tests without optional external tools
+        run: |
+          python -m pytest -q --tb=short tests/unittests
