@@ -1,0 +1,149 @@
+name: Compare missing PAUP on both revisions and run with the documented switch
+on:
+  push:
+    branches: ['verify/taxon-checks-09284a2']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9","3.12","3.13"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 09284a29730d518bb3b79aaf075c63b1ce0bbfd3
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify the tested source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 09284a29730d518bb3b79aaf075c63b1ce0bbfd3
+          test "$(git rev-parse HEAD^)" = f0ba7d91fc082728157437841e00dd994b8f723f
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/dendropy/datamodel/taxonmodel.py\ntests/unittests/test_datamodel_taxon.py')"
+          git show HEAD^:src/dendropy/datamodel/taxonmodel.py > before.py
+          python -m pip install 'setuptools<81' 'pytest<9'
+          echo "PYTHONPATH=$PWD/src" >> "$GITHUB_ENV"
+          cat > ref.py <<'PY'
+          import ast,sys,random,gc,time,statistics,tracemalloc
+          from pathlib import Path
+          import dendropy
+          from dendropy import TaxonNamespace as NS,Tree
+          assert Path(dendropy.__file__).resolve()==Path("src/dendropy/__init__.py").resolve()
+          def method(path):
+              text=Path(path).read_text()
+              cls=next(n for n in ast.parse(text).body if isinstance(n,ast.ClassDef) and n.name=="TaxonNamespace")
+              node=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="get_taxa")
+              env={}
+              exec(compile(ast.Module(body=[node],type_ignores=[]),path,"exec"),env)
+              return env["get_taxa"]
+          old=method("before.py")
+          new=NS.get_taxa
+          print("ENV",sys.version,dendropy.__file__)
+          def parity():
+              rng=random.Random(1053)
+              labels=[None,0,1,"1","A","b","B","a","ß","SS","İ","i","Σ","ς","é","é","X","", "none"]
+              count=0
+              for n in [0,1,2,8,50,101]:
+                  for default in (False,True):
+                      for override in (None,False,True):
+                          for first in (False,True):
+                              ns=NS(is_case_sensitive=default)
+                              for _ in range(n): ns.new_taxon(rng.choice(labels))
+                              for m in (0,1,2,3,5,25,100):
+                                  for query in [rng.choices(labels[3:],k=m),rng.choices(labels,k=m)]:
+                                      for kind in [list,tuple,iter]:
+                                          a=old(ns,kind(query),override,first)
+                                          b=new(ns,kind(query),override,first)
+                                          assert len(a)==len(b) and all(x is y for x,y in zip(a,b)), (n,m,first,override)
+                                          count+=1
+                              if n: ns[0].label="New"
+                              assert old(ns,["new","a"])==new(ns,["new","a"])
+              for f in (old,new):
+                  ns=NS(["A","B"])
+                  def names():
+                      yield "a"
+                      ns[1].label="C"
+                      yield "c"
+                  assert f(ns,names())==list(ns)
+              print("PARITY",count,"identical lengths, order and object identity plus 72 relabel and lazy input checks")
+          PY
+      - name: Compare with the parent on duplicate labels and non-string input
+        run: |
+          python -c 'import ref; ref.parity()'
+          python -m pytest -q tests/unittests/test_datamodel_taxon.py tests/unittests/test_datamodel_tree_taxon_management.py
+      - name: Reproduce missing executable on both revisions
+        run: |
+          set -euo pipefail
+          git worktree add --detach ../original HEAD^
+          python - <<'PY'
+          import os,sys,subprocess,shutil
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          assert not shutil.which("paup")
+          assert not os.environ.get("DENDROPY_PAUP_EXECUTABLE_PATH")
+          group="tests/unittests/test_datamodel_split_bitmasks.py::SplitCountTest::"
+          cases=[group+s for s in ("test_basic_split_count_with_incorrect_rootings_raises_error","test_basic_split_count_with_incorrect_weight_treatment_raises_error","test_basic_split_counting_under_different_rootings")]
+          cases.append("tests/unittests/test_paup.py::PaupWrapperSplitsParse::test_group1")
+          for folder in [Path("../original").resolve(),Path.cwd()]:
+              env=dict(os.environ,PYTHONPATH=str(folder/"src"))
+              subprocess.run([sys.executable,"-c","import dendropy,pathlib;assert pathlib.Path(dendropy.__file__).resolve()==pathlib.Path('src/dendropy/__init__.py').resolve()"],cwd=folder,env=env,check=True)
+              rc=subprocess.run([sys.executable,"-m","pytest","-q","--tb=no","--junitxml=external.xml",*cases],env=env,cwd=folder,stdout=subprocess.PIPE,text=True)
+              print(rc.stdout[-1250:])
+              assert rc.returncode==1
+              results=ET.parse(folder/"external.xml").findall(".//testcase")
+              assert len(results)==4 and {t.get("name") for t in results}=={c.split("::")[-1]for c in cases}
+              for t in results:
+                  e=t.find("failure")
+                  assert e is not None and "FileNotFoundError" in e.get("message") and "'paup'" in e.get("message")
+              print("PAUP",folder.name,4,"identical missing executable failures")
+          PY
+      - name: Time the four-label example and check small or missing batches
+        if: matrix.python == '3.12'
+        run: |
+          python -u - <<'PY'
+          from ref import *
+          from timeit import Timer
+          def compare(label,call,n):
+              values=[]
+              for i in range(-1,12):
+                  row={}
+                  for f in ([old,new] if i%2 else [new,old]):
+                      NS.get_taxa=f
+                      row[f]=Timer(call).timeit(n)*1e6/n
+                  if i>=0:values.append(row)
+              print("TIME",label,n,[round(statistics.median(r[f]for r in values),3)for f in [old,new]],"us wins",sum(r[old]>r[new]for r in values))
+          path="docs/source/examples/pythonidae.mle.nex"
+          labels=["Python sebae","Python regius","Python curtus","Python molurus"]
+          t=Tree.get(path=path,schema="nexus")
+          ns=t.taxon_namespace
+          print("DATA",len(ns))
+          NS.get_taxa=old
+          expect=t.mrca(taxon_labels=labels)
+          NS.get_taxa=new
+          assert t.mrca(taxon_labels=labels) is expect
+          compare("doc_example_loaded",lambda:t.mrca(taxon_labels=labels),1000)
+          def cold():
+              return Tree.get(path=path,schema="nexus").mrca(taxon_labels=labels)
+          compare("doc_example_read_and_query",cold,5)
+          for k in (0,2,12,64,256):
+              ns=NS([str(i) for i in range(k)])
+              for query in (["1","0"],["missing"]*16,[str(i) for i in range(64)]):
+                  assert old(ns,query)==new(ns,query)
+                  compare(("get_taxa",k,len(query)),lambda:ns.get_taxa(query),100)
+          NS.get_taxa=new
+          PY
+      - name: Run the unit suite with PAUP interoperability disabled
+        if: matrix.python == '3.12'
+        env:
+          DENDROPY_PAUP_EXECUTABLE_PATH: NONE
+        run: |
+          python -c 'from dendropy.interop import paup; assert not paup.DENDROPY_PAUP_INTEROPERABILITY'
+          python -m pytest -q --tb=short tests/unittests
